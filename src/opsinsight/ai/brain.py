@@ -1,5 +1,6 @@
 import time
 import json
+import re
 from typing import List, Dict, Any, Optional
 
 from opsinsight.tools.schemas import tools
@@ -8,6 +9,7 @@ from opsinsight.config.manager import get_config_dict
 from opsinsight.config.constants import DEFAULT_MODELS, DEFAULT_API_BASES
 from opsinsight.ai.resolver import resolve_litellm_model, validate_credentials
 from opsinsight.ai.errors import handle_api_error
+from opsinsight.ai.schemas import PatchProposal
 
 
 def stream_words(text: str) -> None:
@@ -45,6 +47,116 @@ def _prepare_messages_for_ollama(messages: List[Dict[str, Any]]) -> List[Dict[st
     return prepared
 
 
+def _extract_json_string(text: str) -> str:
+    """
+    Extracts raw JSON string from LLM responses, stripping optional markdown code fences.
+    """
+    text = text.strip()
+    # Check for markdown code fences like ```json ... ``` or ``` ... ```
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return text
+
+
+def request_patch_proposal(
+    messages: List[Dict[str, Any]],
+    config: Optional[Dict[str, Optional[str]]] = None
+) -> PatchProposal:
+    """
+    Requests a structured PatchProposal from the configured LLM:
+    - Enforces strict PatchProposal schema via response_format for LiteLLM providers.
+    - Enforces format=PatchProposal.model_json_schema() and temperature=0 for Ollama.
+    - Parses and validates output via PatchProposal.model_validate_json.
+    """
+    raw_config = config or get_config_dict()
+    provider = (raw_config.get("OPS_PROVIDER") or "gemini").strip().lower()
+    model = (raw_config.get("OPS_MODEL") or DEFAULT_MODELS.get(provider, "gemini-2.5-flash")).strip()
+    api_key = raw_config.get("OPS_API_KEY")
+    api_base = raw_config.get("OPS_API_BASE")
+
+    if api_key:
+        api_key = api_key.strip()
+    if api_base:
+        api_base = api_base.strip()
+
+    if provider == "ollama":
+        if not api_base or ("custom" in api_base.lower() and "11434" not in api_base):
+            api_base = DEFAULT_API_BASES["ollama"]
+    elif provider == "ollama-cloud":
+        if not api_base or ("custom" in api_base.lower() and "ollama" not in api_base.lower()):
+            api_base = DEFAULT_API_BASES["ollama-cloud"]
+
+    if provider == "openai-compatible" and not api_key:
+        api_key = "none"
+
+    if not validate_credentials(provider, api_key, api_base):
+        raise RuntimeError(f"Invalid credentials for provider '{provider}'.")
+
+    raw_response_text = ""
+
+    if provider in ("ollama", "ollama-cloud"):
+        try:
+            from ollama import Client
+        except ImportError:
+            raise ImportError("Missing required dependency 'ollama'. Please run: pip install ollama")
+
+        if provider == "ollama-cloud":
+            host = api_base or "https://ollama.com"
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            client = Client(host=host, headers=headers)
+        else:
+            host = api_base or "http://localhost:11434"
+            client = Client(host=host)
+
+        ollama_model = resolve_litellm_model(provider, model)
+        prepared_messages = _prepare_messages_for_ollama(messages)
+
+        try:
+            response = client.chat(
+                model=ollama_model,
+                messages=prepared_messages,
+                format=PatchProposal.model_json_schema(),
+                options={"temperature": 0}
+            )
+            raw_response_text = getattr(response.message, "content", "") or ""
+        except Exception as e:
+            handle_api_error(e, provider, host)
+            raise
+
+    else:
+        try:
+            import litellm
+        except ImportError:
+            raise ImportError("Missing required dependency 'litellm'. Please run: pip install litellm")
+
+        litellm.telemetry = False
+        litellm_model = resolve_litellm_model(provider, model)
+
+        completion_kwargs: Dict[str, Any] = {
+            "model": litellm_model,
+            "messages": messages,
+            "response_format": PatchProposal,
+            "temperature": 0
+        }
+
+        if api_key:
+            completion_kwargs["api_key"] = api_key
+
+        if api_base and provider == "openai-compatible":
+            completion_kwargs["api_base"] = api_base
+
+        try:
+            response = litellm.completion(**completion_kwargs)
+            raw_response_text = getattr(response.choices[0].message, "content", "") or ""
+        except Exception as e:
+            handle_api_error(e, provider, api_base if provider == "openai-compatible" else None)
+            raise
+
+    cleaned_json = _extract_json_string(raw_response_text)
+    return PatchProposal.model_validate_json(cleaned_json)
+
+
 def start_chat_session(messages: List[Dict[str, Any]], config: Optional[Dict[str, Optional[str]]] = None, _depth: int = 0) -> None:
     """
     Direct function-based Brain for OpsInsight:
@@ -52,7 +164,6 @@ def start_chat_session(messages: List[Dict[str, Any]], config: Optional[Dict[str
     - Uses `litellm.completion` for all other providers (gemini, openai, anthropic, groq, openai-compatible).
     - Normalizes tool calling across both engines seamlessly with safety guards.
     """
-    # Safety guard against infinite tool recursion loops
     if _depth >= 6:
         print("\n⚠️ OpsInsight Warning: Maximum tool recursion depth reached (6 turns). Stopping loop to prevent deadlock.")
         return
@@ -68,7 +179,6 @@ def start_chat_session(messages: List[Dict[str, Any]], config: Optional[Dict[str
     if api_base:
         api_base = api_base.strip()
 
-    # Default endpoints with provider-mismatch protection
     if provider == "ollama":
         if not api_base or ("custom" in api_base.lower() and "11434" not in api_base):
             api_base = DEFAULT_API_BASES["ollama"]
@@ -76,7 +186,6 @@ def start_chat_session(messages: List[Dict[str, Any]], config: Optional[Dict[str
         if not api_base or ("custom" in api_base.lower() and "ollama" not in api_base.lower()):
             api_base = DEFAULT_API_BASES["ollama-cloud"]
 
-    # OpenAI-compatible requires a non-empty string for client API key
     if provider == "openai-compatible" and not api_key:
         api_key = "none"
 
@@ -88,7 +197,6 @@ def start_chat_session(messages: List[Dict[str, Any]], config: Optional[Dict[str
 
     if provider in ("ollama", "ollama-cloud"):
         try:
-            import ollama
             from ollama import Client
         except ImportError:
             print("❌ Error: Missing required dependency 'ollama'.")
@@ -158,9 +266,7 @@ def start_chat_session(messages: List[Dict[str, Any]], config: Optional[Dict[str
 
         if api_key:
             completion_kwargs["api_key"] = api_key
-        
-        # CRITICAL FIX: Only pass api_base if provider is openai-compatible 
-        # to prevent global base pollution for Groq, Gemini, and OpenAI.
+
         if api_base and provider == "openai-compatible":
             completion_kwargs["api_base"] = api_base
 
@@ -200,7 +306,6 @@ def start_chat_session(messages: List[Dict[str, Any]], config: Optional[Dict[str
 
         time.sleep(0.5)
 
-        # Build standardized assistant message with tool_calls
         tool_calls_payload = []
         for tc in parsed_tool_calls:
             tool_calls_payload.append({
@@ -219,7 +324,6 @@ def start_chat_session(messages: List[Dict[str, Any]], config: Optional[Dict[str
         }
         messages.append(assistant_msg)
 
-        # Execute each tool and append tool response
         for tc in parsed_tool_calls:
             call_id = tc["id"]
             fn_name = tc["name"]
@@ -234,7 +338,6 @@ def start_chat_session(messages: List[Dict[str, Any]], config: Optional[Dict[str
                 "content": result_str
             })
 
-        # Recurse with updated message history and incremented depth counter
         return start_chat_session(messages, config=raw_config, _depth=_depth + 1)
 
     else:

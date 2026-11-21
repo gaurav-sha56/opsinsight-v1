@@ -1,7 +1,7 @@
 import os
 import sys
 import getpass
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 
 from opsinsight.config.constants import (
     VALID_PROVIDERS,
@@ -20,6 +20,17 @@ from opsinsight.config.manager import (
     ensure_gitignore_has_ops_config,
     read_config_file
 )
+from opsinsight.ai.brain import request_patch_proposal
+from opsinsight.ai.prompts import get_patch_messages
+from opsinsight.patcher.diff_engine import (
+    compute_candidate_files,
+    compute_unified_diff,
+    display_patch_proposal,
+    PatchMatchError
+)
+from opsinsight.patcher.transaction import PatchTransaction
+from opsinsight.verifier.runner import verify_patch
+from opsinsight.verifier.evaluator import evaluate_verification
 
 
 def get_questionary():
@@ -567,3 +578,135 @@ def run_interactive_config_menu() -> None:
             if new_base is not None and new_base.strip():
                 set_config_value("OPS_API_BASE", new_base.strip(), scope=scope)
                 print(f"✅ Successfully updated OPS_API_BASE to '{new_base.strip()}' ({scope})")
+
+
+def run_patch_workflow(
+    file_name: str,
+    baseline_result: Dict[str, Any],
+    max_retries: int = 2,
+    auto_approve: bool = False,
+    explain_only: bool = False,
+    no_stream: bool = False,
+    cli_args: Optional[List[str]] = None,
+    config: Optional[Dict[str, Optional[str]]] = None
+) -> bool:
+    """
+    Bounded Self-Healing Loop for OpsInsight (max_retries = 2):
+      1. Request PatchProposal from LLM (structured Pydantic output with beginner explanation).
+      2. Compute candidate in-memory content and unified diff (raises PatchMatchError without touching disk).
+      3. Render clean beginner-friendly ErrorExplanation panel and unified diff preview (supports typewriter streaming).
+      4. If explain-only, exit without modifying disk. If not auto-approve, prompt for confirmation.
+      5. Enter PatchTransaction, write candidate changes to disk.
+      6. Run verify_patch(...) with Stage 1 watchdog and evaluate via evaluate_verification(...).
+      7. If passed: tx.commit(), print success, and exit cleanly.
+      8. If failed / error: tx.rollback() immediately, feed failure feedback back to LLM for retry.
+      9. If retries exhausted: ensure disk restored to pre-session state and print diagnostic summary.
+    """
+    target_abs = os.path.abspath(file_name)
+    if not os.path.exists(target_abs):
+        print(f"❌ Error: File '{file_name}' not found.")
+        return False
+
+    with open(target_abs, "r", encoding="utf-8") as f:
+        file_content = f.read()
+
+    retry_feedback: Optional[str] = None
+    attempt = 0
+
+    while attempt <= max_retries:
+        if attempt > 0:
+            print(f"\n🔄 OpsInsight Self-Healing Loop: Retry {attempt}/{max_retries}...")
+
+        # 1. Request PatchProposal
+        messages = get_patch_messages(
+            error_message=baseline_result.get("error", "Unknown runtime error"),
+            file_path=file_name,
+            file_content=file_content,
+            retry_feedback=retry_feedback
+        )
+
+        try:
+            proposal = request_patch_proposal(messages, config=config)
+        except Exception as e:
+            print(f"\n❌ Failed to generate structured PatchProposal: {e}")
+            attempt += 1
+            if attempt <= max_retries:
+                retry_feedback = f"Error generating patch proposal: {e}"
+                continue
+            break
+
+        # 2. Compute candidate files & diffs in memory
+        try:
+            candidate_files = compute_candidate_files(proposal)
+            diff_map = {}
+            for path, (orig, cand) in candidate_files.items():
+                diff_map[path] = compute_unified_diff(orig, cand, path)
+        except PatchMatchError as pme:
+            print(f"\n❌ PatchMatchError: {pme}")
+            attempt += 1
+            if attempt <= max_retries:
+                retry_feedback = f"PatchMatchError: {pme}. Please provide an exact search_block verbatim from the file."
+                continue
+            break
+
+        # 3. Render clean beginner-friendly ErrorExplanation + diff preview
+        display_patch_proposal(proposal, diff_map, no_stream=no_stream)
+
+        if explain_only:
+            print("ℹ️ --explain-only: Preview complete. No files were modified.")
+            return True
+
+        # 4. User confirmation
+        if not auto_approve:
+            try:
+                ans = input("Apply this patch and run auto-verification? [y/N]: ").strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                ans = "n"
+            if ans not in ("y", "yes"):
+                print("❌ Patch cancelled by user.")
+                return False
+
+        # 5. Atomic snapshot transaction
+        target_files = list(candidate_files.keys())
+        tx = PatchTransaction(target_files)
+        with tx:
+            # Write changes to disk
+            for path, (_, cand) in candidate_files.items():
+                parent = os.path.dirname(path)
+                if parent and not os.path.exists(parent):
+                    os.makedirs(parent, exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(cand)
+
+            # 6. Post-patch verification
+            print("\n⏳ Auto-verifying patch with Stage 1 execution watchdog...")
+            post_result = verify_patch(file_name, cli_args=cli_args)
+            ver_result = evaluate_verification(baseline_result, post_result)
+
+            if ver_result.passed:
+                tx.commit()
+                print(f"\n✅ {ver_result.summary}")
+                print(f"🎉 Patch verified and applied successfully to '{file_name}'!\n")
+                return True
+            else:
+                tx.rollback()
+                print(f"\n⚠️ Verification failed: [{ver_result.status}] {ver_result.summary}")
+                attempt += 1
+                if attempt <= max_retries:
+                    retry_feedback = (
+                        f"Previous patch failed verification!\n"
+                        f"Status: {ver_result.status}\n"
+                        f"Summary: {ver_result.summary}\n"
+                        f"Compiler/Runtime Output:\n{ver_result.raw_output}"
+                    )
+
+    print(f"\n❌ Self-healing retries exhausted ({max_retries} retries). All files restored to pre-session state.")
+    return False
+
+
+def handle_run(args: List[str]) -> None:
+    """Delegates to handle_run in main.py for ops run <filename>."""
+    from opsinsight.cli.main import handle_run as _handle_run
+    return _handle_run(args)
+
+

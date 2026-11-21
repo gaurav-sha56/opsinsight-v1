@@ -1,6 +1,7 @@
 import time
 import sys
 import os
+from typing import Optional, Dict, Any
 
 from opsinsight.core.detector import detect_file_type
 from opsinsight.core.compilers import get_run_command
@@ -11,31 +12,75 @@ from opsinsight.ai.brain import start_chat_session
 from opsinsight.ai.prompts import get_prompt
 
 
-def analyze_error(error_message: str) -> None:
-    """Generates the debugging prompt and starts the interactive AI chat session."""
+def analyze_error(
+    error_message: str,
+    file_name: Optional[str] = None,
+    baseline_result: Optional[dict] = None,
+    auto_approve: bool = False,
+    explain_only: bool = False,
+    no_stream: bool = False,
+    cli_args: Optional[list] = None
+) -> None:
+    """
+    Analyzes error. If target file is known and exists, launches bounded self-healing patch loop.
+    Otherwise falls back to interactive chat session.
+    """
+    if file_name is None and len(sys.argv) > 1:
+        raw_args = sys.argv[1:]
+        if raw_args[0].lower() == "run":
+            raw_args = raw_args[1:]
+        non_flags = [a for a in raw_args if not a.startswith("--")]
+        if non_flags:
+            candidate = non_flags[0]
+            if os.path.exists(candidate) and candidate not in ("start", "init", "config", "run"):
+                file_name = candidate
+                if len(non_flags) > 1 and cli_args is None:
+                    cli_args = non_flags[1:]
+
+    auto_approve = auto_approve or ("--auto-approve" in sys.argv)
+    explain_only = explain_only or ("--explain-only" in sys.argv)
+    no_stream = no_stream or ("--no-stream" in sys.argv)
+
+    if file_name and os.path.exists(file_name):
+        from opsinsight.cli.commands import run_patch_workflow
+        base_res = baseline_result or {"success": False, "error": error_message, "stage": "runtime"}
+        run_patch_workflow(
+            file_name=file_name,
+            baseline_result=base_res,
+            auto_approve=auto_approve,
+            explain_only=explain_only,
+            no_stream=no_stream,
+            cli_args=cli_args
+        )
+        return
+
     prompts = get_prompt(error_message)
     messages = [{"role": "user", "content": prompts}]
     start_chat_session(messages)
 
 
-def main() -> None:
-    if len(sys.argv) < 2:
-        print("Usage: ops <file> OR ops start OR ops init OR ops config")
+def handle_run(args: list) -> None:
+    """
+    Executes and debugs a target file under Stage 1 & Stage 2 pipeline:
+    Usage: ops run <filename> [extra_args...] [--auto-approve] [--no-stream] [--explain-only]
+    """
+    if not args:
+        print("❌ Error: Missing target file to run.")
+        print("Usage: ops run <filename> [extra_args...] [--auto-approve] [--no-stream]")
         return
 
-    arg = sys.argv[1].lower()
+    auto_approve = "--auto-approve" in args
+    no_stream = "--no-stream" in args
+    explain_only = "--explain-only" in args
 
-    if arg == "start":
-        handle_start()
-        return
-    elif arg == "init":
-        handle_init()
-        return
-    elif arg == "config":
-        handle_config_command(sys.argv[2:])
+    clean_args = [a for a in args if a not in ("--auto-approve", "--no-stream", "--explain-only")]
+    if not clean_args:
+        print("❌ Error: Missing target file to run.")
+        print("Usage: ops run <filename> [extra_args...] [--auto-approve] [--no-stream]")
         return
 
-    file_name = sys.argv[1]
+    file_name = clean_args[0]
+    extra_args = clean_args[1:]
 
     if not os.path.exists(file_name):
         print(f"❌ Error: File '{file_name}' not found.")
@@ -75,13 +120,42 @@ def main() -> None:
         print(f"❌ Error: {ve}")
         return
 
-    program_output = run_program(run_program_command)
+    program_output = run_program(
+        run_program_command,
+        extra_args=extra_args if extra_args else None,
+        return_details=True
+    )
     if program_output["success"]:
         pass
     else:
         print("\nError detected!. Analyzing with OpsInsight...")
         time.sleep(0.5)
         analyze_error(program_output["error"])
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        print("Usage: ops run <file> [extra_args...] [--auto-approve] [--no-stream]")
+        print("Usage: ops <file> OR ops start OR ops init OR ops config")
+        return
+
+    arg = sys.argv[1].lower()
+
+    if arg == "start":
+        handle_start()
+        return
+    elif arg == "init":
+        handle_init()
+        return
+    elif arg == "config":
+        handle_config_command(sys.argv[2:])
+        return
+    elif arg == "run":
+        handle_run(sys.argv[2:])
+        return
+
+    # Direct shorthand: ops <file> [extra_args...]
+    handle_run(sys.argv[1:])
 
 
 if __name__ == "__main__":
